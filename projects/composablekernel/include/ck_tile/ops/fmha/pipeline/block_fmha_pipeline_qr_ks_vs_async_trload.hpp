@@ -274,17 +274,19 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
         auto k_dram_window =
             make_tile_window(k_dram_block_window_tmp,
                              {physical_seqlen_k_start, 0},
-                             Policy::template MakeKDramTileDistribution<Problem>());
+                             Policy::template MakeKDramTileDistribution<Problem, true>());
 
         auto k_lds_write_view = make_tensor_view<address_space_enum::lds>(
-            static_cast<KDataType*>(smem_ptr), Policy::template MakeKLdsBlockDescriptor<Problem>());
+            static_cast<KDataType*>(smem_ptr),
+            Policy::template MakeKLdsBlockDescriptor<Problem, true>());
+
         auto k_lds_read_view = make_tensor_view<address_space_enum::lds>(
             static_cast<KDataType*>(smem_ptr),
-            Policy::template MakeKLdsBlockDescriptor<Problem, false, true>());
+            Policy::template MakeKLdsBlockDescriptor<Problem, true, true>());
 
         auto k_lds_write_window =
             make_tile_window(k_lds_write_view,
-                             Policy::template MakeKLdsBlockDescriptor<Problem>().get_lengths(),
+                             Policy::template MakeKLdsBlockDescriptor<Problem, true>().get_lengths(),
                              {0, 0});
         auto k_lds_read_window =
             make_tile_window(k_lds_read_view,
@@ -293,9 +295,12 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
                              Policy::template MakeKRegTileDistribution<Problem>());
 
         // S tile in LDS
+        constexpr index_t qk_shared_size_for_s =
+            max(Policy::template GetSmemSizeQ<Problem>(),
+                Policy::template GetSmemSizeK<Problem, true>());
         auto s_lds = make_tensor_view<address_space_enum::lds>(
-            reinterpret_cast<SaccDataType*>(reinterpret_cast<char*>(smem_ptr) +
-                                            Policy::template GetSmemSizeK<Problem>()),
+            reinterpret_cast<SaccDataType*>(reinterpret_cast<char*>(smem_ptr) + qk_shared_size_for_s +
+                                            Policy::template GetSmemSizeV<Problem>()),
             Policy::template MakeSLdsBlockDescriptor<Problem>());
         auto s_write_lds_window = make_tile_window(
             s_lds, Policy::template MakeSLdsBlockDescriptor<Problem>().get_lengths(), {0, 0});
@@ -311,15 +316,14 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
                              {physical_seqlen_k_start, 0},
                              Policy::template MakeVDramTileDistribution<Problem>());
 
+        constexpr index_t qk_shared_size =
+            max(Policy::template GetSmemSizeQ<Problem>(),
+                Policy::template GetSmemSizeK<Problem, true>());
         auto v_lds_write_view = make_tensor_view<address_space_enum::lds>(
-            reinterpret_cast<VDataType*>(static_cast<char*>(smem_ptr) +
-                                         Policy::template GetSmemSizeK<Problem>() +
-                                         Policy::template GetSmemSizeS<Problem>()),
+            reinterpret_cast<VDataType*>(static_cast<char*>(smem_ptr) + qk_shared_size),
             Policy::template MakeVLdsBlockDescriptor<Problem>());
         auto v_lds_read_view = make_tensor_view<address_space_enum::lds>(
-            reinterpret_cast<VDataType*>(static_cast<char*>(smem_ptr) +
-                                         Policy::template GetSmemSizeK<Problem>() +
-                                         Policy::template GetSmemSizeS<Problem>()),
+            reinterpret_cast<VDataType*>(static_cast<char*>(smem_ptr) + qk_shared_size),
             Policy::template MakeVLdsBlockDescriptor<Problem, true>());
         auto v_lds_write_window =
             make_tile_window(v_lds_write_view,
@@ -347,9 +351,14 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
 
         block_sync_lds();
         async_load_tile(k_lds_write_window, k_dram_window);
+        move_tile_window(k_dram_window, {kN0, 0});
+        // FIX: use vmcnt(0) + lgkmcnt(0) for real sync (k_vmem_insts/v_vmem_insts
+        // would have been a no-op because count > current vmcnt)
+        block_sync_lds_direct_load<0>();
+        block_sync_lds<0>();
+        auto k_tile = load_tile(k_lds_read_window);
 
-        constexpr index_t k_vmem_insts = k_dram_window.get_num_of_access();
-        constexpr index_t v_vmem_insts = v_dram_window.get_num_of_access();
+        __builtin_amdgcn_sched_barrier(0);
 
         do
         {
@@ -364,17 +373,11 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
 
             if constexpr(1 < k0_loops)
             {
+                // No per-iter sync needed: K is already in LDS (waited at outer iter
+                // boundary) and V async_load can stay in background during QK.
                 static_for<0, k0_loops - 1, 1>{}([&](auto i_k0) {
-                    if constexpr(i_k0 == 0)
-                    {
-                        block_sync_lds_direct_load<v_vmem_insts>();
-                    }
-                    else
-                    {
-                        block_sync_lds_direct_load<0>();
-                    }
-
-                    auto k_tile = load_tile(k_lds_read_window);
+                    move_tile_window(k_lds_read_window, {0, kK0});
+                    auto k_tile_switch = load_tile(k_lds_read_window);
 
                     gemm_0(s_acc,
                            get_slice_tile(q_tile,
@@ -382,26 +385,13 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
                                           sequence<kM0, (i_k0 + 1) * kK0>{}),
                            k_tile);
 
-                    // loop over along the [K]ey head dimension
-                    move_tile_window(k_dram_window, {0, kK0});
-                    block_sync_lds();
-                    async_load_tile(k_lds_write_window, k_dram_window);
+                    k_tile = k_tile_switch;
                 });
-                // move back to the origin
-                move_tile_window(k_dram_window, {0, -kK0 * (k0_loops - 1)});
+                // Reset window position back to start for next iter
+                move_tile_window(k_lds_read_window, {0, -kK0 * (k0_loops - 1)});
             }
 
-            if constexpr(k0_loops == 1)
-            {
-                block_sync_lds_direct_load<v_vmem_insts>();
-            }
-            else
-            {
-                block_sync_lds_direct_load<0>();
-            }
-
-            auto k_tile = load_tile(k_lds_read_window);
-
+            // Final gemm with last chunk
             gemm_0(s_acc,
                    get_slice_tile(q_tile,
                                   sequence<0, (k0_loops - 1) * kK0>{},
@@ -445,13 +435,6 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
                 }
             }
 
-            // move K tile windows after current status checked
-            // prefetch next-tile along [K]ey sequence length dimension
-            move_tile_window(k_dram_window, {kN0, 0});
-
-            block_sync_lds();
-            async_load_tile(k_lds_write_window, k_dram_window);
-
             // Gemm1
             auto s_new = [&]() {
                 if constexpr(kNWarp > 1)
@@ -477,6 +460,17 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
             // performance regression because of un-coexecutable packed math, silent it for now
             block_tile_reduce_sync(
                 m_local, f_max, bool_constant<false>{} /*, bool_constant<false>{}*/);
+
+            static_for<0, 12, 1>{}([&](auto i) {
+                ignore = i;
+                __builtin_amdgcn_sched_group_barrier(0x008, 1, 0); // MFMA
+                __builtin_amdgcn_sched_group_barrier(0x100, 1, 0); // DS_READ
+            });
+            static_for<0, 4, 1>{}([&](auto i) {
+                ignore = i;
+                __builtin_amdgcn_sched_group_barrier(0x008, 1, 0); // MFMA
+                __builtin_amdgcn_sched_group_barrier(0x100, 2, 0); // DS_READ
+            });
 
             const auto m_old = m; // m{j-1}
             tile_elementwise_inout(
@@ -567,22 +561,26 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
                 });
             });
 
-            block_sync_lds_direct_load<k_vmem_insts>();
+            // FIX: V async_load (issued at iter start) needs full completion before reading.
+            // Wait both vmcnt(0) and lgkmcnt(0) - covers vmem + LDS write side.
+            block_sync_lds_direct_load<0>();
+            block_sync_lds<0>();
 
             auto v_tile = load_tile_transpose(v_lds_read_window);
-
+            async_load_tile(k_lds_write_window, k_dram_window);
+            move_tile_window(k_dram_window, {kN0, 0});
             if constexpr(1 < k1_loops)
             {
                 static_for<0, k1_loops - 1, 1>{}([&](auto i_k1) {
+                    move_tile_window(v_lds_read_window, {kK1, 0});
+                    auto v_tile_switch = load_tile_transpose(v_lds_read_window);
                     gemm_1(o_acc,
                            get_slice_tile(p_tile,
                                           sequence<0, i_k1 * kK1>{},
                                           sequence<kM0, (i_k1 + 1) * kK1>{}),
                            v_tile);
 
-                    // loop over along the [V]alue Sequence length
-                    move_tile_window(v_lds_read_window, {kK1, 0});
-                    load_tile_transpose(v_tile, v_lds_read_window);
+                    v_tile = v_tile_switch;
                 });
                 // move back to the origin
                 move_tile_window(v_lds_read_window, {-kK1 * (k1_loops - 1), 0});
@@ -593,7 +591,10 @@ struct BlockFmhaPipelineQRKSVSAsyncTrload
                                   sequence<0, (k1_loops - 1) * kK1>{},
                                   sequence<kM0, k1_loops * kK1>{}),
                    v_tile);
-
+            // FIX: K[i+1] async_load needs full completion before next iter QK reads it.
+            block_sync_lds_direct_load<0>();
+            block_sync_lds<0>();
+            k_tile = load_tile(k_lds_read_window);
         } while(++i_total_loops < num_total_loop);
 
         if constexpr(kStoreLSE)

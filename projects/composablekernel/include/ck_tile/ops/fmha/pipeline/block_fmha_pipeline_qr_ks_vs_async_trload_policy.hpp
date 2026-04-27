@@ -811,8 +811,8 @@ struct BlockFmhaPipelineQRKSVSAsyncTrloadDefaultPolicy
     {
         // Alignment on gfx950 is 1280 Bytes
         // Alignment before gfx950 is 512 Bytes.
-        return max(GetSmemSizeQ<Problem>(),
-                   GetSmemSizeK<Problem>() + GetSmemSizeS<Problem>() + GetSmemSizeV<Problem>());
+        return max(GetSmemSizeQ<Problem>(), GetSmemSizeK<Problem, true>()) +
+               GetSmemSizeV<Problem>() + GetSmemSizeS<Problem>();
     }
 };
 
