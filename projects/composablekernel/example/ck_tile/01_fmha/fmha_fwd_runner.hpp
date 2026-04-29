@@ -822,12 +822,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
     }
     else if(init_method == "nf")
     {
-        ck_tile::FillNormalDistribution<QDataType>{0.f, 3.f, next_seed()}(q_host);
-        ck_tile::FillNormalDistribution<KDataType>{0.f, 3.f, next_seed()}(k_host);
-        ck_tile::FillNormalDistribution<KDataType>{0.f, 3.f, next_seed()}(knew_host);
-        ck_tile::FillNormalDistribution<VDataType>{0.f, 3.f, next_seed()}(v_host);
-        ck_tile::FillNormalDistribution<VDataType>{0.f, 3.f, next_seed()}(vnew_host);
-        ck_tile::FillNormalDistribution<BiasDataType>{0.f, 3.f, next_seed()}(bias_host);
+        // NOTE: hdim256 perf-alignment with opus_attn — changed Q/K/V σ from 3.0 to 2/sqrt(3)
+        // (~1.1547) so the normal distribution has the same variance as the aligned uniform
+        // [-2,2] (opus uses uniform [-2,2]). This keeps the typical S=QK^T magnitudes
+        // comparable while retaining heavier tails than uniform — enough row_max drift to
+        // exercise #7's conditional rescale path, without over-stressing it.
+        constexpr float k_nf_sigma = 1.154700538f; // 2/sqrt(3), matches Var(Uniform[-2,2])
+        ck_tile::FillNormalDistribution<QDataType>{0.f, k_nf_sigma, next_seed()}(q_host);
+        ck_tile::FillNormalDistribution<KDataType>{0.f, k_nf_sigma, next_seed()}(k_host);
+        ck_tile::FillNormalDistribution<KDataType>{0.f, k_nf_sigma, next_seed()}(knew_host);
+        ck_tile::FillNormalDistribution<VDataType>{0.f, k_nf_sigma, next_seed()}(v_host);
+        ck_tile::FillNormalDistribution<VDataType>{0.f, k_nf_sigma, next_seed()}(vnew_host);
+        ck_tile::FillNormalDistribution<BiasDataType>{0.f, k_nf_sigma, next_seed()}(bias_host);
     }
     else if(init_method == "tf" || init_method == "2")
     {
