@@ -588,11 +588,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
             static_assert(kNPerBlock % NPerRow == 0);
             static_assert(kKPerBlock % kKPack == 0);
 
-            constexpr index_t kVKIterPad =
-                (Problem::BlockFmhaShape::kQKHeaddim <= 64) ? 16 : 0;
-
-            return (kKPerBlock / kKPack) *
-                   ((kNPerBlock / NPerRow) * (PixelsPerRow + kKPack) + kVKIterPad);
+            return (kKPerBlock / kKPack) * (kNPerBlock / NPerRow) * (PixelsPerRow + kKPack);
         }();
 
         return max(SingleKSize, SingleVSize);
@@ -744,8 +740,6 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
         constexpr index_t kKPerBlock = Problem::BlockFmhaShape::kK1;
         static_assert(kNPerBlock % NPerRow == 0);
         static_assert(kKPerBlock % kKPack == 0);
-        constexpr index_t kVKIterPad =
-            (Problem::BlockFmhaShape::kQKHeaddim <= 64) ? 16 : 0;
 
         constexpr auto v_lds_block_desc_0 = make_naive_tensor_descriptor(
             make_tuple(number<NumKVLdsBuffers>{},
@@ -754,7 +748,7 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
                        number<NPerRow>{},
                        number<kKPack>{}),
             make_tuple(number<GetSingleSmemElementSpaceSize<Problem>()>{},
-                       number<(kNPerBlock / NPerRow) * (PixelsPerRow + kKPack) + kVKIterPad>{},
+                       number<(kNPerBlock / NPerRow) * (PixelsPerRow + kKPack)>{},
                        number<PixelsPerRow + kKPack>{},
                        number<kKPack>{},
                        number<1>{}),
