@@ -114,14 +114,15 @@ v86 = ((lane>>3)&7) * 144 + ((lane>>2)&1) * 64 + (lane&3) * 4
 - `((lane>>2)&1) * 64` = n_intra_half × 64 bytes (from shuffle distribution, NOT from LDS row stride)
 - `(lane&3) * 4` = k_pack_pair × 4 bytes (2 bf16 per DW)
 
-#### V write bank conflict (0.42/access) — root cause
+#### V write bank conflict analysis — writes are conflict-free [VERIFIED]
 
-The 64-byte n_intra stride is **baked into the shuffle distribution**, not the LDS descriptor. Combined with the 144-byte n_group stride:
-- Lane `l` and lane `l+36` write to addresses differing by `4×144 + 64 = 640 bytes = 160 DW`
-- `160 % 32 = 0` → same bank → 2-way conflict on every bank
-- Changing the LDS row padding does NOT fix this because `bit2 * 64` is fixed by the register distribution
+V writes are perfectly balanced: all 32 banks receive exactly 4 DW each per ds_write2_b32 instruction. Zero bank conflicts from writes.
 
-**Fix requires** changing `MakeShuffledVRegBlockDescriptor` to produce a distribution where no lane pair maps to the same bank, OR adding XOR-based bank swizzling in the store address computation.
+#### V read bank conflict (0.42/access) — confirmed source [VERIFIED]
+
+Verified via comment-out profiling: disabling GEMM1 → bank conflicts drop from 0.42 to 0.00. The conflicts come 100% from GEMM1's `ds_read_b128` reading V from LDS (the B operand of `BlockGemmARegBSmemCRegV2`). The GEMM1 B operand distribution maps lanes to N positions in the V LDS tile, and the padded row stride (72 elements = 36 DW) causes address clustering on 8 of 32 banks.
+
+**Fix:** Apply `make_xor_transform` to `MakeVLdsBlockDescriptor`, following the pattern in `qr_async_trload` policy. Both V store and V read paths use the same descriptor, so the XOR propagates to both automatically.
 
 ### V read path (GEMM1: ds_read_b128)
 
