@@ -48,7 +48,7 @@ set(FMHA_FWD_CODE_GEN_COMMON_ARGS
   --targets ${FMHA_TARGETS_ARG}
   --api ${FMHA_FWD_APIS}
   --optdim 64,128
-  --filter *_bf16_*qr_async*nlogits*nbias*nmask*nlse*ndropout*nskip*nsink*
+  --filter *_bf16_*qr_async*nlogits*nbias*nlse*ndropout*nskip*nsink*
 )
 set(FMHA_BWD_CODE_GEN_COMMON_ARGS
   ${CMAKE_CURRENT_LIST_DIR}/generate.py
